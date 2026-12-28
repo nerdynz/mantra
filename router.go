@@ -104,14 +104,15 @@ func WithAuthorization(base http.Handler, store *datastore.Datastore) http.Handl
 
 		ctx = context.WithValue(ctx, "request_id", reqId)
 
-		auth := r.Header.Get("Authorization")
 		padlock, err := security.New(r)
 		if err != nil {
 			twirp.WriteError(w, twirp.NewError(twirp.Unauthenticated, "not logged in"))
 			return
 		}
 
-		ctx = context.WithValue(ctx, "authorization", auth)
+		// the token can come from the Authorization header or the session cookie, either way handlers
+		// find it through the ctx
+		ctx = security.ContextWithAuthorization(ctx, r)
 		if !padlock.IsLoggedIn() {
 			twirp.WriteError(w, twirp.NewError(twirp.Unauthenticated, "not logged in"))
 			return
@@ -127,6 +128,14 @@ func WithAuthorization(base http.Handler, store *datastore.Datastore) http.Handl
 	}), 20*time.Second, "request timed out")
 }
 
+// WithOptionalAuthorization passes on the token, if there is one, without requiring it. an open service
+// like Logout still needs to know who is calling
+func WithOptionalAuthorization(base http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		base.ServeHTTP(w, r.WithContext(security.ContextWithAuthorization(r.Context(), r)))
+	})
+}
+
 type TwirpServer interface {
 	http.Handler
 	PathPrefix() string
@@ -135,13 +144,13 @@ type TwirpServer interface {
 func (customRouter *CustomRouter) Twirp(twirpserver TwirpServer, securityType AuthMethod) {
 	slog.Info("Twirp", "url registered", twirpserver.PathPrefix())
 	if securityType == OPEN {
-		customRouter.Mux.Handle(twirpserver.PathPrefix(), twirpserver)
+		customRouter.Mux.Handle(twirpserver.PathPrefix(), WithOptionalAuthorization(twirpserver))
 		return
 	}
 
 	if securityType == TODO && customRouter.store.Settings.IsDevelopment() {
 		slog.Warn("Twirp", "URL marked as TODO", twirpserver.PathPrefix())
-		customRouter.Mux.Handle(twirpserver.PathPrefix(), twirpserver)
+		customRouter.Mux.Handle(twirpserver.PathPrefix(), WithOptionalAuthorization(twirpserver))
 		return
 	}
 
@@ -242,7 +251,7 @@ func authenticate(w http.ResponseWriter, req *http.Request, store *datastore.Dat
 	}
 
 	if loggedInUser != nil {
-		fn(w, req, store)
+		fn(w, req.WithContext(security.ContextWithAuthorization(req.Context(), req)), store)
 		return
 	}
 
